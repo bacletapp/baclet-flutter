@@ -31,4 +31,7 @@ jobs:
         if: ${{ !cancelled() }}
       - name: Check it is ready for pub.dev
         if: ${{ !cancelled() && matrix.flutter == 'latest' }}
-        run: dart pub publish --dry-run
+        # New Flutter versions edit analysis_options.yaml on every run, which fails the check.
+        run: |
+          git checkout -- analysis_options.yaml
+          dart pub publish --dry-run
