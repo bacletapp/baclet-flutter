@@ -1,0 +1,23 @@
+name: baclet
+description: Auth, database, storage, realtime and functions for Flutter apps built on Baclet.
+version: 0.1.0
+homepage: https://baclet.app
+repository: https://github.com/bacletapp/baclet-flutter
+
+environment:
+  sdk: ^3.4.0
+  flutter: ">=3.22.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  app_links: ">=6.3.0 <8.0.0"
+  crypto: ^3.0.3
+  http: ^1.2.0
+  shared_preferences: ^2.3.0
+  url_launcher: ^6.3.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ">=4.0.0 <7.0.0"
