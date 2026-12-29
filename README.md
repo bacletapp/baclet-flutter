@@ -23,8 +23,15 @@ await baclet.auth.signInWithProvider(AuthProvider.google, redirectTo: 'com.examp
 final products = await baclet.database.table('products').orderBy('price').limit(20).get();
 final orderId = await baclet.database.table('orders').add({'total': 4200});
 
+final messages = baclet.database
+    .table('messages')
+    .where('chatId', isEqualTo: chatId)
+    .orderBy('createdAt', descending: true)
+    .limit(50)
+    .snapshots();
+
 StreamBuilder(
-  stream: baclet.database.table('messages').snapshots(),
+  stream: messages, // create it once, in initState
   builder: (context, snapshot) => Text('${snapshot.data?.length ?? 0} messages'),
 );
 
@@ -33,5 +40,7 @@ final receipt = await baclet.functions.call<Map<String, dynamic>>('charge', {'or
 ```
 
 Use the publishable key only. Never put a secret key in an app.
+
+Build a private chat with typing, online status and read receipts: https://www.baclet.app/docs/chat/chat-in-flutter
 
 Setup for provider sign-in and the full guide: https://www.baclet.app/docs/flutter/quickstart

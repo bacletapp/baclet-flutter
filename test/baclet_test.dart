@@ -140,6 +140,82 @@ void main() {
     expect(rows.single['n'], 1);
   });
 
+  test('filters and sorts together', () async {
+    late Map<String, String> sent;
+    final client = clientWith((request) async {
+      sent = request.url.queryParameters;
+      return json({'records': <Object>[]});
+    });
+    final messages = BacletDatabase(client).table('messages');
+    await messages
+        .where('chatId', isEqualTo: 'c1')
+        .where('n', isGreaterThan: 2, isLessThan: 9)
+        .orderBy('createdAt', descending: true)
+        .limit(50)
+        .get();
+    expect(jsonDecode(sent['where']!), [
+      ['chatId', '==', 'c1'],
+      ['n', '>', 2],
+      ['n', '<', 9],
+    ]);
+    expect(sent['orderBy'], 'createdAt');
+    expect(sent['desc'], 'true');
+    expect(() => messages.where('chatId'), throwsArgumentError);
+  });
+
+  test('applies only the changed rows', () async {
+    final stream = [
+      'event: snapshot\ndata: [{"key":"c"},{"key":"b"},{"key":"a"}]\n\n',
+      'event: changes\ndata: {"set":[{"key":"d"}],"at":[0],"remove":["a"]}\n\n',
+      'event: changes\ndata: {"set":[{"key":"b","n":2},{"key":"e"}],"at":[0,2],"remove":["c"]}\n\n',
+    ].join();
+    final client = BacletClient(
+      apiUrl: 'https://api.baclet.app',
+      publishableKey: key,
+      httpClient: MockClient.streaming((request, _) async {
+        expect(request.url.queryParameters['changes'], '1');
+        return http.StreamedResponse(Stream.value(utf8.encode(stream)), 200);
+      }),
+    );
+    final seen = <String>[];
+    await BacletDatabase(client).table('messages').snapshots().take(3).forEach((rows) {
+      seen.add(rows.map((row) => row['key']).join());
+      rows.clear(); // must not disturb later changes
+    });
+    expect(seen, ['cba', 'dcb', 'bde']);
+  });
+
+  test('shows who is online, and sends typing sparingly', () async {
+    final typing = <Object?>[];
+    final client = BacletClient(
+      apiUrl: 'https://api.baclet.app',
+      publishableKey: key,
+      httpClient: MockClient.streaming((request, body) async {
+        if (request.method == 'POST') {
+          typing.add((jsonDecode(await body.bytesToString()) as Map)['typing']);
+          return http.StreamedResponse(Stream.value(utf8.encode('{"key":"x"}')), 200);
+        }
+        expect(request.url.path, '/v1/projects/$project/presence/events');
+        return http.StreamedResponse(
+          Stream.value(utf8.encode('event: presence\ndata: [{"userId":"u2","online":true,"typing":true}]\n\n')),
+          200,
+        );
+      }),
+    );
+    await client.saveSession(session('a'));
+    final presence = BacletDatabase(client).table('chats').row('c1').presence();
+    final people = await presence.people.first;
+    expect(people.single.userId, 'u2');
+    expect(people.single.typing, isTrue);
+    for (var i = 0; i < 20; i++) {
+      presence.setTyping(true);
+    }
+    presence.setTyping(false);
+    presence.setTyping(false);
+    await Future<void>.delayed(const Duration(milliseconds: 20));
+    expect(typing, [true, false]);
+  });
+
   test('calls a function by name', () async {
     final client = clientWith((request) async {
       expect(request.url.path, '/v1/projects/$project/functions/greet');

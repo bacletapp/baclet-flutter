@@ -33,12 +33,46 @@ class BacletTable {
 
   BacletTable _with(Map<String, String> more) => BacletTable._(_client, name, {..._query, ...more});
 
+  BacletTable _filter(List<List<Object?>> conditions) {
+    final before = _query['where'];
+    return _with({
+      'where': jsonEncode([if (before != null) ...jsonDecode(before) as List, ...conditions]),
+    });
+  }
+
   /// Sorts by a field. Set [descending] for the largest or newest rows first.
   BacletTable orderBy(String field, {bool descending = false}) =>
-      _with({'orderBy': field, if (descending) 'desc': 'true'});
+      _with({'orderBy': field, 'desc': '$descending'});
 
-  /// Rows where [field] has this value.
-  BacletTable where(String field, {required Object isEqualTo}) => _with({'orderBy': field, 'equalTo': '$isEqualTo'});
+  /// Keeps rows whose [field] matches every given comparison. Call it again for another field.
+  /// Combine it with [orderBy] to sort by any field.
+  BacletTable where(
+    String field, {
+    Object? isEqualTo,
+    Object? isNotEqualTo,
+    Object? isGreaterThan,
+    Object? isGreaterThanOrEqualTo,
+    Object? isLessThan,
+    Object? isLessThanOrEqualTo,
+    List<Object>? whereIn,
+    bool? isNull,
+  }) {
+    final conditions = <List<Object?>>[
+      if (isEqualTo != null) [field, '==', _plain(isEqualTo)],
+      if (isNotEqualTo != null) [field, '!=', _plain(isNotEqualTo)],
+      if (isGreaterThan != null) [field, '>', _plain(isGreaterThan)],
+      if (isGreaterThanOrEqualTo != null) [field, '>=', _plain(isGreaterThanOrEqualTo)],
+      if (isLessThan != null) [field, '<', _plain(isLessThan)],
+      if (isLessThanOrEqualTo != null) [field, '<=', _plain(isLessThanOrEqualTo)],
+      if (whereIn != null) [field, 'in', whereIn.map(_plain).toList()],
+      if (isNull != null) [field, isNull ? '==' : '!=', null],
+    ];
+    // A missing value must not silently widen the query.
+    if (conditions.isEmpty) throw ArgumentError('where("$field") needs a value to compare with.');
+    return _filter(conditions);
+  }
+
+  static Object _plain(Object value) => value is DateTime ? value.toUtc().toIso8601String() : value;
 
   BacletTable limit(int count) => _with({'limit': '$count'});
 
@@ -120,10 +154,95 @@ class BacletRow {
   /// Changes the given fields of an existing row.
   Future<void> update(Json value) => _client.sendAsUser('PATCH', _path, body: {'path': table, 'value': value});
 
+  /// Records that the signed-in user has seen this row, such as a chat, up to now. The time appears
+  /// in the row's `readBy` for every participant. Needs a table with the participants rule.
+  Future<void> markRead() => _client.sendAsUser('POST', '$_path/read', body: {'path': table});
+
+  /// Shows who else is online and typing in this row, such as a chat. People count as online while
+  /// their app follows any row or table.
+  BacletPresence presence() => BacletPresence._(_client, '$table/$key');
+
   Future<void> delete() => _client.sendAsUser('DELETE', _path, body: {'path': table});
 
   /// The row now, then again after every change. Null means it does not exist.
   Stream<Json?> snapshots() => _watch<Json?>(_client, '$table/$key', const {}, (rows) => rows.isEmpty ? null : rows.first, get);
+}
+
+/// Somebody else in a row that several people share.
+class BacletPerson {
+  const BacletPerson({required this.userId, required this.online, required this.typing});
+
+  factory BacletPerson._fromJson(Json json) => BacletPerson(
+        userId: json['userId'] as String,
+        online: json['online'] as bool,
+        typing: json['typing'] as bool,
+      );
+
+  final String userId;
+  final bool online;
+  final bool typing;
+
+  Json toJson() => {'userId': userId, 'online': online, 'typing': typing};
+}
+
+/// Who is online and typing in one row. Create it once, for example in `initState`.
+class BacletPresence {
+  BacletPresence._(this._client, this._path);
+
+  final BacletClient _client;
+  final String _path;
+  Timer? _idle;
+  DateTime? _sentAt;
+
+  String get _endpoint => '/v1/projects/${_client.projectId}/presence';
+
+  /// Everybody else, now and after every change. Listen to it to be able to use [setTyping].
+  late final Stream<List<BacletPerson>> people = _watch<List<BacletPerson>>(
+    _client,
+    _path,
+    const {},
+    _parse,
+    () async {
+      final json = await _client.sendAsUser('GET', _endpoint, query: {'path': _path}) as Json;
+      return _parse((json['people'] as List).cast<Json>());
+    },
+    endpoint: 'presence/events',
+  );
+
+  static List<BacletPerson> _parse(List<Json> people) => people.map(BacletPerson._fromJson).toList();
+
+  /// Call it on every keystroke. It tells the others at most every few seconds, and typing ends
+  /// by itself when the calls stop.
+  void setTyping(bool typing) {
+    _idle?.cancel();
+    if (!typing) {
+      if (_sentAt != null) _send(false);
+      return;
+    }
+    _idle = Timer(const Duration(seconds: 4), () => setTyping(false));
+    final sentAt = _sentAt;
+    if (sentAt == null || DateTime.now().difference(sentAt) >= const Duration(seconds: 3)) _send(true);
+  }
+
+  void _send(bool typing) {
+    _sentAt = typing ? DateTime.now() : null;
+    // Typing is only a hint. Failing to send it must never disturb the app.
+    unawaited(_client
+        .sendAsUser('POST', _endpoint, body: {'path': _path, 'typing': typing})
+        .then<void>((_) {}, onError: (Object _) {}));
+  }
+}
+
+/// Puts changed rows at their new positions. The others keep their order.
+List<Json> _applyChanges(List<Json> rows, Json changes) {
+  final changed = (changes['set'] as List).cast<Json>();
+  final positions = (changes['at'] as List).cast<int>();
+  final gone = {...(changes['remove'] as List).cast<String>(), ...changed.map((row) => row['key'] as String)};
+  final next = rows.where((row) => !gone.contains(row['key'])).toList();
+  for (var i = 0; i < changed.length; i++) {
+    next.insert(positions[i], changed[i]);
+  }
+  return next;
 }
 
 /// Streams a table, and polls only while the stream is down.
@@ -132,8 +251,9 @@ Stream<T> _watch<T>(
   String path,
   Map<String, String> query,
   FutureOr<T> Function(List<Json> rows) parse,
-  Future<T> Function() fetch,
-) {
+  Future<T> Function() fetch, {
+  String endpoint = 'database/events',
+}) {
   late final StreamController<T> controller;
   StreamSubscription<String>? lines;
   Timer? retry;
@@ -141,6 +261,11 @@ Stream<T> _watch<T>(
   var closed = false;
   var wait = const Duration(seconds: 1);
   String? last;
+  // The rows as last streamed. A message with only the changed rows builds on them.
+  var rows = <Json>[];
+  var event = '';
+  // One message at a time and in order, for the same reason.
+  var queue = Future<void>.value();
 
   void deliver(T value) {
     final encoded = jsonEncode(value);
@@ -177,7 +302,7 @@ Stream<T> _watch<T>(
       if (closed) return;
       final request = http.Request(
         'GET',
-        client.uri('/v1/projects/${client.projectId}/database/events', {'path': path, ...query}),
+        client.uri('/v1/projects/${client.projectId}/$endpoint', {'path': path, 'changes': '1', ...query}),
       )..headers.addAll({...client.headers(accessToken: session?.accessToken), 'Accept': 'text/event-stream'});
       final response = await client.http_.send(request).timeout(const Duration(seconds: 30));
       if (response.statusCode != 200) {
@@ -189,16 +314,23 @@ Stream<T> _watch<T>(
         return;
       }
       lines = response.stream.transform(utf8.decoder).transform(const LineSplitter()).listen(
-        (line) async {
+        (line) {
+          if (line.startsWith('event: ')) event = line.substring(7);
           if (!line.startsWith('data: ')) return;
           wait = const Duration(seconds: 1);
           poll?.cancel();
           poll = null;
-          try {
-            deliver(await parse((jsonDecode(line.substring(6)) as List).cast<Json>()));
-          } catch (error, stack) {
-            if (!closed) controller.addError(error, stack);
-          }
+          final onlyChanges = event == 'changes';
+          queue = queue.then((_) async {
+            try {
+              final message = jsonDecode(line.substring(6));
+              rows = onlyChanges ? _applyChanges(rows, message as Json) : (message as List).cast<Json>();
+              // A copy, because apps may sort or change the list they get.
+              deliver(await parse(List.of(rows)));
+            } catch (error, stack) {
+              if (!closed) controller.addError(error, stack);
+            }
+          });
         },
         onError: (_) => disconnected(),
         onDone: disconnected,
