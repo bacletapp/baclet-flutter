@@ -1,0 +1,34 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Flutter ${{ matrix.flutter }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version pubspec.yaml allows, and the latest.
+        flutter: ["3.22.0", "latest"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ matrix.flutter != 'latest' && matrix.flutter || '' }}
+      - run: flutter pub get
+      - run: flutter analyze --no-fatal-infos
+        if: ${{ !cancelled() }}
+      - run: flutter test
+        if: ${{ !cancelled() }}
+      - name: Check it is ready for pub.dev
+        if: ${{ !cancelled() && matrix.flutter == 'latest' }}
+        run: dart pub publish --dry-run
