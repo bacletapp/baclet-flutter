@@ -76,3 +76,16 @@ class BacletSession {
         'expires_at': expiresAt.millisecondsSinceEpoch,
       };
 }
+
+/// What people can sign in with.
+class BacletCapabilities {
+  const BacletCapabilities({required this.providers});
+
+  factory BacletCapabilities.fromJson(Map<String, dynamic> json) =>
+      BacletCapabilities(providers: {...(json['providers'] as List? ?? const []).cast<String>()});
+
+  /// Names such as `email`, `phone`, `anonymous` and `google`.
+  final Set<String> providers;
+
+  bool has(String provider) => providers.contains(provider);
+}

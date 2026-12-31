@@ -224,4 +224,101 @@ void main() {
     });
     expect(await BacletFunctions(client).call<String>('greet', {'name': 'Ada'}), 'Hello Ada');
   });
+
+  test('manages files', () async {
+    final sent = <String>[];
+    var links = 0;
+    final file = {'key': 'a.png', 'size_bytes': 3, 'content_type': 'image/png', 'visibility': 'private'};
+    final client = BacletClient(
+      apiUrl: 'https://api.baclet.app',
+      publishableKey: key,
+      storageBucket: 'files',
+      httpClient: MockClient((request) async {
+        final path = request.url.path.split('/storage').last;
+        sent.add('${request.method} $path ${request.url.query}${request.body}');
+        if (path == '/objects/list') {
+          return json({'objects': [file], 'next_cursor': request.url.queryParameters.containsKey('cursor') ? '' : 'c2'});
+        }
+        if (path == '/objects' && request.method == 'GET') {
+          return json({'url': 'https://files/${links++}', 'expires_at': DateTime.now().add(const Duration(hours: 1)).toUtc().toIso8601String()});
+        }
+        return json(file);
+      }),
+    );
+    final storage = BacletStorage(client);
+    final page = await storage.list(prefix: 'avatars/', limit: 1);
+    expect([page.files.single.path, page.files.single.size, page.nextCursor], ['a.png', 3, 'c2']);
+    expect((await storage.list(cursor: page.nextCursor)).nextCursor, isNull);
+    final picture = storage.ref('/a.png');
+    expect((await picture.getInfo()).contentType, 'image/png');
+    expect(await picture.getDownloadURL(), await picture.getDownloadURL());
+    await picture.copyTo('b.png');
+    await picture.moveTo('/c.png');
+    expect(sent.last, 'POST /objects/move {"bucket":"files","from":"a.png","to":"c.png"}');
+    expect(await picture.getDownloadURL(), 'https://files/1');
+  });
+
+  test('verifies, resets, reloads and lists sign-in methods', () async {
+    final sent = <String>[];
+    final client = clientWith((request) async {
+      sent.add(request.url.path.split('/').last);
+      if (request.url.path.endsWith('/me')) {
+        return json({'user': {'id': 'u1', 'display_name': 'Ada L', 'status': 'active', 'email_verified_at': '2026-01-01'}});
+      }
+      if (request.url.path.endsWith('/capabilities')) return json({'providers': ['email', 'google']});
+      return json({'message': 'ok'});
+    });
+    final auth = authFor(client);
+    await auth.verifyEmail('t');
+    await auth.resetPassword(token: 't', password: 'new-password');
+    expect((await auth.capabilities()).has('google'), isTrue);
+    expect(await auth.reloadUser(), isNull);
+    await client.saveSession(session('a'));
+    expect((await auth.reloadUser())!.emailVerified, isTrue);
+    expect(auth.currentUser!.displayName, 'Ada L');
+    expect(client.currentSession!.accessToken, 'a');
+    expect(sent, ['verify-email', 'reset-password', 'capabilities', 'me']);
+  });
+
+  test('a website finishes a sign-in after it was left', () async {
+    final client = clientWith((request) async => request.url.path.endsWith('/url')
+        ? json({'url': 'https://github.com/login'})
+        : json(session((jsonDecode(request.body) as Map)['code_verifier'] as String)));
+    final auth = authFor(client);
+    expect(await auth.handleRedirect(Uri.parse('https://shop.example/#/home')), isNull);
+    final page = await auth.getSignInUrl(AuthProvider.github, redirectTo: 'https://shop.example/');
+    expect(page.host, 'github.com');
+    final back = Uri.parse('https://shop.example/#auth=success&code=once');
+    expect((await auth.handleRedirect(back))!.id, 'u1');
+    expect(client.currentSession!.accessToken, hasLength(43));
+    expect(await auth.handleRedirect(back), isNull); // the code works once
+  });
+
+  test('pages, dates and the server time', () async {
+    late http.Request last;
+    final client = clientWith((request) async {
+      last = request;
+      return json(request.method == 'GET' ? {'records': <Object>[]} : {'key': '7'});
+    });
+    final orders = BacletDatabase(client).table('orders');
+    await orders.orderBy('createdAt').startAfter(DateTime.utc(2026)).limit(5).get();
+    expect(last.url.queryParameters['cursor'], '2026-01-01T00:00:00.000Z');
+    expect(() => orders.startAfter(1), throwsArgumentError);
+    // A table that counts its keys up answers with the real one.
+    expect(await orders.add({'at': DateTime.utc(2026), 'paidAt': serverTimestamp}), '7');
+    expect((jsonDecode(last.body) as Map)['value'], {'at': '2026-01-01T00:00:00.000Z', 'paidAt': {'.sv': 'timestamp'}});
+  });
+
+  test('sign-out removes the phone while the session still works', () async {
+    final sent = <String>[];
+    final client = clientWith((request) async {
+      sent.add('${request.method} ${request.url.path.split('/').last} ${request.headers['Authorization']}');
+      return json({'message': 'ok'});
+    });
+    await client.saveSession(session('a'));
+    await client.save('push_token', 'token');
+    await authFor(client).signOut();
+    expect(sent, ['DELETE devices Bearer a', 'POST logout Bearer a']);
+    expect(await client.saved('push_token'), isNull);
+  });
 }

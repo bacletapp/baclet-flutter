@@ -1,0 +1,15 @@
+# `flutter create` makes these.
+.dart_tool/
+build/
+android/
+ios/
+web/
+test/
+.idea/
+*.iml
+.metadata
+pubspec.lock
+analysis_options.yaml
+README.md
+.flutter-plugins
+.flutter-plugins-dependencies

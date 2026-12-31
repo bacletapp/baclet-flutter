@@ -1,0 +1,38 @@
+name: baclet_push
+description: Push notifications for Flutter apps built on Baclet, on Android, iPhone and the web. No Firebase project needed.
+version: 0.1.0
+homepage: https://baclet.app
+repository: https://github.com/bacletapp/baclet-flutter/tree/main/baclet_push
+issue_tracker: https://github.com/bacletapp/baclet-flutter/issues
+
+environment:
+  sdk: ^3.4.0
+  flutter: ">=3.22.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_web_plugins:
+    sdk: flutter
+  baclet: ^0.2.0
+  web: ^1.0.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  http: ^1.2.0
+  flutter_lints: ">=4.0.0 <7.0.0"
+
+flutter:
+  assets:
+    - assets/baclet-push.js
+  plugin:
+    platforms:
+      android:
+        package: app.baclet.push
+        pluginClass: BacletPushPlugin
+      ios:
+        pluginClass: BacletPushPlugin
+      web:
+        pluginClass: WebPush
+        fileName: src/web.dart

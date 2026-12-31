@@ -74,6 +74,24 @@ class BacletAuth {
   Future<BacletUser> signInWithPhone({required String phone, required String code}) =>
       _signIn('/phone/verify', {'phone': phone, 'code': code});
 
+  /// What people can sign in with in this project, as set in the dashboard.
+  Future<BacletCapabilities> capabilities() async =>
+      BacletCapabilities.fromJson(await _client.send('GET', '/v1/projects/${_client.projectId}/auth/capabilities') as Map<String, dynamic>);
+
+  /// Reads the signed-in user from the server again, for example after the email was verified.
+  /// Returns null when nobody is signed in anymore.
+  Future<BacletUser?> reloadUser() async {
+    if (_client.currentSession == null) return null;
+    try {
+      final json = await _client.sendAsUser('GET', '$_base/me') as Map<String, dynamic>;
+      return await _client.saveUser(json['user'] as Map<String, dynamic>);
+    } on BacletException catch (error) {
+      if (error.status != 401) rethrow;
+      await _client.clearSession();
+      return null;
+    }
+  }
+
   /// Signs in with Google, Apple, GitHub and others in the phone's browser.
   ///
   /// [redirectTo] must open your app, such as `com.example.shop://callback`, and must be
@@ -83,12 +101,7 @@ class BacletAuth {
     required String redirectTo,
     Duration timeout = const Duration(minutes: 5),
   }) async {
-    final verifier = _randomText();
-    final challenge = base64Url.encode(sha256.convert(ascii.encode(verifier)).bytes).replaceAll('=', '');
-    final json = await _client.send('GET', '$_base/providers/${provider.name}/url', query: {
-      'redirect_to': redirectTo,
-      'code_challenge': challenge,
-    });
+    final (page, verifier) = await _signInPage(provider, redirectTo);
     final target = Uri.parse(redirectTo);
     final answer = Completer<Uri>();
     // Listen before the browser opens, so a quick return is not missed.
@@ -97,23 +110,57 @@ class BacletAuth {
       if (matches && link.fragment.contains('auth=') && !answer.isCompleted) answer.complete(link);
     });
     try {
-      if (!await _openUrl(Uri.parse((json as Map<String, dynamic>)['url'] as String))) {
+      if (!await _openUrl(page)) {
         throw const BacletException('The sign-in page could not be opened.');
       }
       final link = await answer.future.timeout(
         timeout,
         onTimeout: () => throw const BacletException('Sign-in was not finished in time.', reason: 'timeout'),
       );
-      final result = Uri.splitQueryString(link.fragment);
-      final code = result['code'];
-      if (result['auth'] != 'success' || code == null) {
-        final reason = result['reason'] ?? 'sign_in_failed';
-        throw BacletException(_reasons[reason] ?? 'Sign-in did not finish.', status: 400, reason: reason);
-      }
-      return await _signIn('/exchange', {'code': code, 'code_verifier': verifier});
+      return await _finish(link, verifier);
     } finally {
       await links.cancel();
     }
+  }
+
+  Future<(Uri, String)> _signInPage(AuthProvider provider, String redirectTo) async {
+    final verifier = _randomText();
+    final challenge = base64Url.encode(sha256.convert(ascii.encode(verifier)).bytes).replaceAll('=', '');
+    final json = await _client.send('GET', '$_base/providers/${provider.name}/url', query: {
+      'redirect_to': redirectTo,
+      'code_challenge': challenge,
+    }) as Map<String, dynamic>;
+    return (Uri.parse(json['url'] as String), verifier);
+  }
+
+  /// Swaps the one-time code in the address for a session.
+  Future<BacletUser> _finish(Uri link, String verifier) {
+    final result = Uri.splitQueryString(link.fragment);
+    final code = result['code'];
+    if (result['auth'] != 'success' || code == null) {
+      final reason = result['reason'] ?? 'sign_in_failed';
+      throw BacletException(_reasons[reason] ?? 'Sign-in did not finish.', status: 400, reason: reason);
+    }
+    return _signIn('/exchange', {'code': code, 'code_verifier': verifier});
+  }
+
+  /// The address of a provider's sign-in page, for a website that opens it itself. The person comes back
+  /// to [redirectTo], where [handleRedirect] finishes the sign-in. In an app, use [signInWithProvider].
+  Future<Uri> getSignInUrl(AuthProvider provider, {required String redirectTo}) async {
+    final (page, verifier) = await _signInPage(provider, redirectTo);
+    await _client.save('oauth_verifier', verifier);
+    return page;
+  }
+
+  /// Finishes a sign-in that started with [getSignInUrl]. Call it when your website starts. Returns null
+  /// when the address holds no sign-in.
+  Future<BacletUser?> handleRedirect([Uri? address]) async {
+    final link = address ?? Uri.base;
+    if (!link.fragment.contains('auth=')) return null;
+    final verifier = await _client.saved('oauth_verifier');
+    if (verifier == null) return null;
+    await _client.save('oauth_verifier', null);
+    return _finish(link, verifier);
   }
 
   static String _randomText() {
@@ -127,11 +174,20 @@ class BacletAuth {
   Future<void> sendEmailVerification(String email) =>
       _client.send('POST', '$_base/resend-verification', body: {'email': email});
 
+  /// Confirms an email address with the token from the email.
+  Future<void> verifyEmail(String token) => _client.send('POST', '$_base/verify-email', body: {'token': token});
+
+  /// Sets a new password with the token from the email.
+  Future<void> resetPassword({required String token, required String password}) =>
+      _client.send('POST', '$_base/reset-password', body: {'token': token, 'password': password});
+
   /// A valid access token for your own server, or null when signed out.
   Future<String?> getIdToken() async => (await _client.getSession())?.accessToken;
 
   /// Signs out on this device, even when the server cannot be reached.
   Future<void> signOut() async {
+    if (_client.currentSession == null) return;
+    await _forgetPhone();
     final session = _client.currentSession;
     if (session == null) return;
     try {
@@ -141,6 +197,21 @@ class BacletAuth {
       // The session still ends here. The server drops it when it expires.
     } finally {
       await _client.clearSession();
+    }
+  }
+
+  /// Stops this person's notifications on this phone, while the session still allows it.
+  Future<void> _forgetPhone() async {
+    final token = await _client.saved('push_token');
+    if (token == null) return;
+    try {
+      // A slow connection must not keep a person signed in.
+      await _client
+          .sendAsUser('DELETE', '/v1/projects/${_client.projectId}/push/devices', body: {'token': token})
+          .timeout(const Duration(seconds: 4));
+      await _client.save('push_token', null);
+    } on Exception {
+      // baclet_push ends the token on the phone instead.
     }
   }
 }

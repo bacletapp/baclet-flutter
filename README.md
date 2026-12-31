@@ -39,6 +39,10 @@ await baclet.storage.ref('avatars/ada.png').putData(bytes, contentType: 'image/p
 final receipt = await baclet.functions.call<Map<String, dynamic>>('charge', {'orderId': orderId});
 ```
 
+With `offline: true` in `Baclet.initialize`, live lists show saved rows without a connection, and changes wait until they can be sent: https://www.baclet.app/docs/flutter/offline
+
+Push notifications for Android, iPhone and the web are in [baclet_push](https://pub.dev/packages/baclet_push).
+
 Use the publishable key only. Never put a secret key in an app.
 
 Build a private chat with typing, online status and read receipts: https://www.baclet.app/docs/chat/chat-in-flutter

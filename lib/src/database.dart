@@ -6,8 +6,11 @@ import 'package:http/http.dart' as http;
 
 import 'client.dart';
 import 'error.dart';
+import 'json.dart';
+import 'offline.dart';
 
-typedef Json = Map<String, dynamic>;
+export 'json.dart' show Json;
+export 'offline.dart' show RejectedWrite, WriteType;
 
 /// The most rows the API returns in one request.
 const _pageSize = 1000;
@@ -19,6 +22,42 @@ class BacletDatabase {
 
   /// A table, such as `products`.
   BacletTable table(String name) => BacletTable._(_client, name, const {});
+
+  Offline get _offline {
+    final offline = _client.offline;
+    if (offline == null) throw const BacletException('Pass offline: true to Baclet.initialize() first.');
+    return offline;
+  }
+
+  /// How many of the signed-in person's changes still wait for a connection. Ask before signing out.
+  int get pendingWrites => _client.offline?.waiting(_client.offline?.user ?? '').length ?? 0;
+
+  /// Changes made offline that the server refused later, for example because the person lost access
+  /// meanwhile. They are no longer shown, but kept until you call `retry()` or `discard()`.
+  /// Refusals from before you listen come first.
+  Stream<RejectedWrite> rejectedWrites() => _offline.rejected();
+
+  /// Sends the changes that wait for a connection now. This also happens by itself.
+  Future<void> sendPendingWrites() => _offline.flush();
+
+  /// Forgets the rows and changes that are kept on this device, also the ones that were not sent.
+  Future<void> clearOfflineData() => _offline.clear();
+}
+
+/// The server's time, as the value of a field: `{'paidAt': serverTimestamp}`.
+const serverTimestamp = {'.sv': 'timestamp'};
+
+/// What a live list or row holds at one moment.
+class BacletSnapshot<T> {
+  const BacletSnapshot(this.value, {this.fromCache = false, this.hasPendingWrites = false});
+
+  final T value;
+
+  /// True while it shows what was saved on the device, before the server answered.
+  final bool fromCache;
+
+  /// True while it includes changes that the server has not confirmed yet.
+  final bool hasPendingWrites;
 }
 
 /// A table, optionally narrowed by [orderBy], [where] and [limit].
@@ -74,6 +113,12 @@ class BacletTable {
 
   static Object _plain(Object value) => value is DateTime ? value.toUtc().toIso8601String() : value;
 
+  /// Continues after this value of the field in [orderBy], for the next page.
+  BacletTable startAfter(Object value) {
+    if (!_query.containsKey('orderBy')) throw ArgumentError('startAfter() needs orderBy() first.');
+    return _with({'cursor': '${_plain(value)}'});
+  }
+
   BacletTable limit(int count) => _with({'limit': '$count'});
 
   /// One row by its key.
@@ -95,25 +140,18 @@ class BacletTable {
   }
 
   /// Adds a row and returns its key.
-  Future<String> add(Json value) async {
-    final key = _uuid();
-    await row(key)._insert(value);
-    return key;
-  }
+  Future<String> add(Json value) => row(newKey())._insert(value);
 
   /// The rows now, then again after every change.
-  Stream<List<Json>> snapshots() => _watch(_client, name, _query, (rows) async {
-        // The stream carries one page. A bigger table is read in full instead.
-        return !_query.containsKey('limit') && rows.length >= _pageSize ? get() : rows;
-      }, get);
+  Stream<List<Json>> snapshots() => detailedSnapshots().map((snapshot) => snapshot.value);
 
-  static String _uuid() {
-    final random = Random.secure();
-    final bytes = List.generate(16, (_) => random.nextInt(256));
-    bytes[6] = (bytes[6] & 0x0f) | 0x40;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    final hex = bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join();
-    return '${hex.substring(0, 8)}-${hex.substring(8, 12)}-${hex.substring(12, 16)}-${hex.substring(16, 20)}-${hex.substring(20)}';
+  /// Like [snapshots], and says whether the rows are saved ones and whether changes still wait.
+  Stream<BacletSnapshot<List<Json>>> detailedSnapshots() {
+    final live = _watch<List<Json>>(_client, name, _query, (rows) async {
+      // The stream carries one page. A bigger table is read in full instead.
+      return !_query.containsKey('limit') && rows.length >= _pageSize ? get() : rows;
+    }, get);
+    return _withOffline(_client, name, null, _query, live);
   }
 }
 
@@ -140,6 +178,11 @@ class BacletRow {
 
   /// Creates the row, or changes the given fields when it exists.
   Future<void> set(Json value) async {
+    final offline = _client.offline;
+    if (offline != null) {
+      await offline.write(WriteType.set, table, key, value);
+      return;
+    }
     try {
       await update(value);
     } on BacletException catch (error) {
@@ -148,11 +191,47 @@ class BacletRow {
     }
   }
 
-  Future<void> _insert(Json value) =>
-      _client.sendAsUser('POST', _rows, body: {'path': table, 'key': key, 'value': value});
+  Future<String> _insert(Json value) async {
+    final offline = _client.offline;
+    if (offline != null) return offline.write(WriteType.add, table, key, value);
+    final made = await _client.sendAsUser('POST', _rows, body: {'path': table, 'key': key, 'value': value});
+    // A table that counts its keys up chooses the key itself.
+    return (made is Map ? made['key'] as String? : null) ?? key;
+  }
 
   /// Changes the given fields of an existing row.
-  Future<void> update(Json value) => _client.sendAsUser('PATCH', _path, body: {'path': table, 'value': value});
+  Future<void> update(Json value) async {
+    final offline = _client.offline;
+    if (offline != null) {
+      await offline.write(WriteType.update, table, key, value);
+      return;
+    }
+    await _client.sendAsUser('PATCH', _path, body: {'path': table, 'value': value});
+  }
+
+  /// Reads the row, lets [change] decide its new fields, and saves them only if nobody else changed
+  /// the row meanwhile. Otherwise it starts again, so keep [change] free of other effects. The row is
+  /// null when there is none yet. It needs a connection. Returns the row's key.
+  ///
+  /// ```dart
+  /// await products.row(id).transaction((row) => {'stock': (row?['stock'] as int? ?? 0) - 1});
+  /// ```
+  Future<String> transaction(FutureOr<Json> Function(Json? row) change) async {
+    for (var attempt = 0; attempt < 5; attempt++) {
+      final row = await get();
+      final value = await change(row == null ? null : Map.of(row));
+      try {
+        final saved = row == null
+            ? await _client.sendAsUser('POST', _rows, body: {'path': table, 'key': key, 'value': value})
+            : await _client.sendAsUser('POST', '/v1/projects/${_client.projectId}/database/transactions',
+                body: {'path': table, 'key': key, 'value': value, 'ifVersion': row['_version']});
+        return (saved is Map ? saved['key'] as String? : null) ?? key;
+      } on BacletException catch (error) {
+        if (error.status != 409) rethrow;
+      }
+    }
+    throw const BacletException('The row changed too often at the same time. Try again.', status: 409);
+  }
 
   /// Records that the signed-in user has seen this row, such as a chat, up to now. The time appears
   /// in the row's `readBy` for every participant. Needs a table with the participants rule.
@@ -162,10 +241,30 @@ class BacletRow {
   /// their app follows any row or table.
   BacletPresence presence() => BacletPresence._(_client, '$table/$key');
 
-  Future<void> delete() => _client.sendAsUser('DELETE', _path, body: {'path': table});
+  Future<void> delete() async {
+    final offline = _client.offline;
+    if (offline != null) {
+      await offline.write(WriteType.delete, table, key);
+      return;
+    }
+    await _client.sendAsUser('DELETE', _path, body: {'path': table});
+  }
 
   /// The row now, then again after every change. Null means it does not exist.
-  Stream<Json?> snapshots() => _watch<Json?>(_client, '$table/$key', const {}, (rows) => rows.isEmpty ? null : rows.first, get);
+  Stream<Json?> snapshots() => detailedSnapshots().map((snapshot) => snapshot.value);
+
+  /// Like [snapshots], and says whether the row is a saved one and whether changes still wait.
+  Stream<BacletSnapshot<Json?>> detailedSnapshots() {
+    final live = _watch<List<Json>>(_client, '$table/$key', const {}, (rows) => rows, () async {
+      final row = await get();
+      return [if (row != null) row];
+    });
+    return _withOffline(_client, table, key, const {}, live).map((snapshot) => BacletSnapshot(
+          snapshot.value.isEmpty ? null : snapshot.value.first,
+          fromCache: snapshot.fromCache,
+          hasPendingWrites: snapshot.hasPendingWrites,
+        ));
+  }
 }
 
 /// Somebody else in a row that several people share.
@@ -231,6 +330,62 @@ class BacletPresence {
         .sendAsUser('POST', _endpoint, body: {'path': _path, 'typing': typing})
         .then<void>((_) {}, onError: (Object _) {}));
   }
+}
+
+/// Shows saved rows first, and changes that wait for a connection, when the app keeps them.
+Stream<BacletSnapshot<List<Json>>> _withOffline(
+  BacletClient client,
+  String table,
+  String? rowKey,
+  Map<String, String> query,
+  Stream<List<Json>> live,
+) {
+  final offline = client.offline;
+  if (offline == null) return live.map(BacletSnapshot.new);
+  late final StreamController<BacletSnapshot<List<Json>>> controller;
+  StreamSubscription<List<Json>>? rows;
+  OfflineView? view;
+  var fresh = false;
+  var closed = false;
+
+  Future<void> start() async {
+    await offline.load();
+    if (closed) return;
+    late final OfflineView mine;
+    void show() {
+      final (value, waiting) = offline.shown(mine);
+      controller.add(BacletSnapshot(value, fromCache: !fresh, hasPendingWrites: waiting));
+    }
+
+    view = mine = OfflineView(user: offline.user ?? '', table: table, rowKey: rowKey, query: query, show: show);
+    offline.watch(mine);
+    if (mine.rows != null) show();
+    rows = live.listen(
+      (value) {
+        // Somebody else signed in, so these rows must not reach the last person's saved ones.
+        if ((offline.user ?? '') != mine.user) return controller.add(BacletSnapshot(value));
+        fresh = true;
+        offline.received(mine, value);
+        show();
+      },
+      onError: (Object error, StackTrace stack) {
+        // Without a connection the saved rows are the answer.
+        if (error is BacletException && error.status == 0 && mine.rows != null) return;
+        controller.addError(error, stack);
+      },
+    );
+  }
+
+  controller = StreamController(
+    onListen: () => unawaited(start()),
+    onCancel: () async {
+      closed = true;
+      final mine = view;
+      if (mine != null) offline.unwatch(mine);
+      await rows?.cancel();
+    },
+  );
+  return controller.stream;
 }
 
 /// Puts changed rows at their new positions. The others keep their order.

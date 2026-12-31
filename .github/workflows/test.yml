@@ -11,13 +11,17 @@ permissions:
 
 jobs:
   test:
-    name: Flutter ${{ matrix.flutter }}
+    name: ${{ matrix.package }}, Flutter ${{ matrix.flutter }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
         # The oldest version pubspec.yaml allows, and the latest.
         flutter: ["3.22.0", "latest"]
+        package: [".", "baclet_push"]
+    defaults:
+      run:
+        working-directory: ${{ matrix.package }}
     steps:
       - uses: actions/checkout@v4
       - uses: subosito/flutter-action@v2
@@ -30,8 +34,39 @@ jobs:
       - run: flutter test
         if: ${{ !cancelled() }}
       - name: Check it is ready for pub.dev
-        if: ${{ !cancelled() && matrix.flutter == 'latest' }}
+        # baclet_push can be checked only once the baclet version that it needs is on pub.dev.
+        if: ${{ !cancelled() && matrix.flutter == 'latest' && matrix.package == '.' }}
         # New Flutter versions edit analysis_options.yaml on every run, which fails the check.
         run: |
           git checkout -- analysis_options.yaml
           dart pub publish --dry-run
+
+  build:
+    name: Push for ${{ matrix.target }}, Flutter ${{ matrix.flutter }}
+    runs-on: ${{ matrix.target == 'ios' && 'macos-latest' || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [apk, ios, web]
+        flutter: ["latest"]
+        include:
+          - target: apk
+            flutter: "3.22.0"
+    defaults:
+      run:
+        working-directory: baclet_push/example
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        if: matrix.target == 'apk'
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          flutter-version: ${{ matrix.flutter != 'latest' && matrix.flutter || '' }}
+      - run: flutter create --org com.example --project-name shop --platforms ${{ matrix.target == 'apk' && 'android' || matrix.target }} .
+      # Writes no file of its own over ours, except these.
+      - run: git checkout -- .
+      - run: flutter build ${{ matrix.target }} ${{ matrix.target != 'web' && '--debug' || '' }} ${{ matrix.target == 'ios' && '--no-codesign' || '' }}

@@ -1,3 +1,13 @@
+## 0.2.0
+
+- `Baclet.initialize(offline: true)`: live lists show saved rows without a connection, and changes wait on the phone until they can be sent. `detailedSnapshots()` says what is saved or waiting, and `rejectedWrites()` gives the changes that the server refused later.
+- Database: `row.transaction()`, `startAfter()`, `serverTimestamp`, and `DateTime` values.
+- Auth: `capabilities()`, `reloadUser()`, `verifyEmail()`, `resetPassword()`, and `getSignInUrl()` with `handleRedirect()` for websites.
+- Storage: `list()`, `getInfo()`, `copyTo()` and `moveTo()`. `putData()` returns the file's details.
+- `Baclet.initialize(name: ...)` and `Baclet.app(name)` connect to more than one project.
+- Push notifications are in the new package `baclet_push`.
+- `add()` returns the right key for tables that count their keys up.
+
 ## 0.1.1
 
 - Private chats and shared rows: `where()` works together with `orderBy()`, and `row.presence()` and `row.markRead()` show who is online, typing and has read.

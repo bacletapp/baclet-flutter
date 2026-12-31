@@ -1,0 +1,16 @@
+name: baclet_push_example
+description: Push notifications with Baclet.
+publish_to: none
+
+environment:
+  sdk: ^3.4.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  baclet: ^0.2.0
+  baclet_push:
+    path: ../
+
+flutter:
+  uses-material-design: true

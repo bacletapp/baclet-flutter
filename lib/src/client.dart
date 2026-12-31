@@ -4,7 +4,9 @@ import 'dart:convert';
 import 'package:http/http.dart' as http;
 
 import 'error.dart';
+import 'json.dart';
 import 'models.dart';
+import 'offline.dart';
 import 'session_store.dart';
 
 /// Talks to one Baclet project and keeps its session fresh.
@@ -15,10 +17,13 @@ class BacletClient {
     this.storageBucket,
     SessionStore? store,
     http.Client? httpClient,
+    bool offline = false,
   })  : apiUrl = _normalize(apiUrl),
         projectId = _projectId(publishableKey),
         store = store ?? MemorySessionStore(),
-        http_ = httpClient ?? http.Client();
+        http_ = httpClient ?? http.Client() {
+    if (offline) this.offline = Offline(this);
+  }
 
   final String apiUrl;
   final String publishableKey;
@@ -28,6 +33,9 @@ class BacletClient {
 
   /// The HTTP client used for every request.
   final http.Client http_;
+
+  /// Keeps rows and changes on the device. Null unless the app asked for it.
+  Offline? offline;
 
   final StreamController<BacletSession?> _changes = StreamController.broadcast();
   BacletSession? _session;
@@ -58,6 +66,14 @@ class BacletClient {
     return value.endsWith('/v1') ? value.substring(0, value.length - 3) : value;
   }
 
+  /// A small value that Baclet's packages keep on this device, such as the push token.
+  Future<String?> saved(String name) => store.read('baclet:$projectId:$name');
+
+  Future<void> save(String name, String? value) {
+    final key = 'baclet:$projectId:$name';
+    return value == null ? store.delete(key) : store.write(key, value);
+  }
+
   /// Loads the session saved by an earlier launch.
   Future<void> restore() async {
     final saved = await store.read(_sessionKey);
@@ -75,6 +91,13 @@ class BacletClient {
     await store.write(_sessionKey, jsonEncode(session.toJson()));
     _changes.add(session);
     return session;
+  }
+
+  /// Puts newer details of the signed-in user into the session.
+  Future<BacletUser?> saveUser(Map<String, dynamic> user) async {
+    final session = _session;
+    if (session == null) return null;
+    return (await saveSession({...session.toJson(), 'user': user})).user;
   }
 
   Future<void> clearSession() async {
@@ -130,7 +153,7 @@ class BacletClient {
   Future<dynamic> send(String method, String path, {Object? body, Map<String, String>? query, String? accessToken}) async {
     final request = http.Request(method, uri(path, query))
       ..headers.addAll(headers(accessToken: accessToken, json: body != null));
-    if (body != null) request.body = jsonEncode(body);
+    if (body != null) request.body = encodeJson(body);
     final http.Response response;
     try {
       response = await http.Response.fromStream(await http_.send(request).timeout(_timeout)).timeout(_timeout);
@@ -172,6 +195,7 @@ class BacletClient {
   }
 
   void close() {
+    offline?.close();
     _changes.close();
     http_.close();
   }
