@@ -105,6 +105,7 @@ public class BacletPushPlugin: NSObject, FlutterPlugin {
     }
 
     /// A tap that started the app, in an app with scenes.
+    @available(iOS 13.0, *)
     @objc(scene:willConnectToSession:options:)
     public func scene(_ scene: UIScene, willConnectTo session: UISceneSession, options: UIScene.ConnectionOptions?) -> Bool {
         guard let response = options?.notificationResponse, let message = read(response.notification) else { return false }

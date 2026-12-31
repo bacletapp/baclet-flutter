@@ -1,6 +1,6 @@
 Pod::Spec.new do |s|
   s.name             = 'baclet_push'
-  s.version          = '0.1.0'
+  s.version          = '0.1.1'
   s.summary          = 'Push notifications for Flutter apps built on Baclet.'
   s.homepage         = 'https://baclet.app'
   s.license          = { :file => '../LICENSE' }
