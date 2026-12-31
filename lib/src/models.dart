@@ -9,6 +9,7 @@ class BacletUser {
     this.avatarUrl,
     this.emailVerified = false,
     this.phoneVerified = false,
+    this.role,
   });
 
   factory BacletUser.fromJson(Map<String, dynamic> json) => BacletUser(
@@ -20,6 +21,7 @@ class BacletUser {
         avatarUrl: json['avatar_url'] as String?,
         emailVerified: json['email_verified_at'] != null,
         phoneVerified: json['phone_verified_at'] != null,
+        role: json['role'] as String?,
       );
 
   final String id;
@@ -30,6 +32,11 @@ class BacletUser {
   final String? avatarUrl;
   final bool emailVerified;
   final bool phoneVerified;
+
+  /// `admin` for the people who run the app. You choose them in the dashboard.
+  final String? role;
+
+  bool get isAdmin => role == 'admin';
 
   bool get isAnonymous => status == 'anonymous';
 }

@@ -20,9 +20,15 @@ class Server {
   /// The rows as the live list gets them: newest first.
   List<Json> get list => rows.values.toList()..sort((a, b) => (b['n'] as int? ?? 0).compareTo(a['n'] as int? ?? 0));
 
+  List<String> following = [];
+
+  /// The rows, for everything that is followed.
+  String get _rows =>
+      following.map((id) => 'event: rows\ndata: ${jsonEncode({'id': id, 'hash': jsonEncode(list), 'rows': list})}\n\n').join();
+
   void push() {
     for (final stream in streams) {
-      if (!stream.isClosed) stream.add(utf8.encode('event: snapshot\ndata: ${jsonEncode(list)}\n\n'));
+      if (!stream.isClosed) stream.add(utf8.encode(_rows));
     }
   }
 
@@ -40,10 +46,11 @@ class Server {
         http.StreamedResponse json(Object value, [int status = 200]) =>
             http.StreamedResponse(Stream.value(utf8.encode(jsonEncode(value))), status);
         final path = request.url.path;
-        if (path.endsWith('/database/events')) {
+        if (path.endsWith('/live')) {
+          following = [for (final one in (jsonDecode(text) as Json)['follow'] as List) (one as Json)['id'] as String];
           final stream = StreamController<List<int>>();
           streams.add(stream);
-          stream.add(utf8.encode('event: snapshot\ndata: ${jsonEncode(list)}\n\n'));
+          stream.add(utf8.encode(_rows));
           return http.StreamedResponse(stream.stream, 200);
         }
         final sent = text.isEmpty ? const <String, dynamic>{} : jsonDecode(text) as Json;

@@ -184,6 +184,27 @@ class BacletAuth {
   /// A valid access token for your own server, or null when signed out.
   Future<String?> getIdToken() async => (await _client.getSession())?.accessToken;
 
+  /// Changes the signed-in person's name or picture. An empty [avatarUrl] removes the picture.
+  Future<BacletUser?> updateProfile({String? displayName, String? avatarUrl}) async {
+    final json = await _client.sendAsUser('PATCH', '$_base/me', body: {
+      if (displayName != null) 'display_name': displayName,
+      if (avatarUrl != null) 'avatar_url': avatarUrl,
+    }) as Map<String, dynamic>;
+    return _client.saveUser(json['user'] as Map<String, dynamic>);
+  }
+
+  /// Changes the signed-in person's password. Their other devices are signed out.
+  Future<void> changePassword({required String currentPassword, required String newPassword}) =>
+      _client.sendAsUser('POST', '$_base/change-password', body: {'current_password': currentPassword, 'new_password': newPassword});
+
+  /// Deletes the signed-in person's account and signs them out. App stores ask for a way to do this in
+  /// the app. Pass the [password] if the account has one. Rows and files stay, so remove what is theirs first.
+  Future<void> deleteAccount({String? password}) async {
+    await _client.sendAsUser('POST', '$_base/delete-account', body: {if (password != null) 'password': password});
+    await _client.save('push_token', null);
+    await _client.clearSession();
+  }
+
   /// Signs out on this device, even when the server cannot be reached.
   Future<void> signOut() async {
     if (_client.currentSession == null) return;

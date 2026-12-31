@@ -1,3 +1,11 @@
+## 0.3.0
+
+- Everything an app follows shares one connection. A screen can follow as many lists, rows and rooms as it needs, and no longer runs out of connections on Android.
+- When somebody else signs in, live lists start anew at once.
+- Auth: `updateProfile()`, `changePassword()` and `deleteAccount()`. `user.isAdmin` is true for the admins you choose in the dashboard.
+- A list that is refused reports it once, and starts by itself when the rule allows it.
+- Needs a Baclet backend from 1 January 2027 or later.
+
 ## 0.2.0
 
 - `Baclet.initialize(offline: true)`: live lists show saved rows without a connection, and changes wait on the phone until they can be sent. `detailedSnapshots()` says what is saved or waiting, and `rejectedWrites()` gives the changes that the server refused later.

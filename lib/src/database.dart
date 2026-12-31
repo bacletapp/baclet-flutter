@@ -1,12 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:math';
-
-import 'package:http/http.dart' as http;
 
 import 'client.dart';
 import 'error.dart';
 import 'json.dart';
+import 'live.dart';
 import 'offline.dart';
 
 export 'json.dart' show Json;
@@ -305,7 +303,7 @@ class BacletPresence {
       final json = await _client.sendAsUser('GET', _endpoint, query: {'path': _path}) as Json;
       return _parse((json['people'] as List).cast<Json>());
     },
-    endpoint: 'presence/events',
+    kind: 'presence',
   );
 
   static List<BacletPerson> _parse(List<Json> people) => people.map(BacletPerson._fromJson).toList();
@@ -388,125 +386,58 @@ Stream<BacletSnapshot<List<Json>>> _withOffline(
   return controller.stream;
 }
 
-/// Puts changed rows at their new positions. The others keep their order.
-List<Json> _applyChanges(List<Json> rows, Json changes) {
-  final changed = (changes['set'] as List).cast<Json>();
-  final positions = (changes['at'] as List).cast<int>();
-  final gone = {...(changes['remove'] as List).cast<String>(), ...changed.map((row) => row['key'] as String)};
-  final next = rows.where((row) => !gone.contains(row['key'])).toList();
-  for (var i = 0; i < changed.length; i++) {
-    next.insert(positions[i], changed[i]);
-  }
-  return next;
-}
-
-/// Streams a table, and polls only while the stream is down.
+/// Follows a table, a row or a room through the app's shared connection.
 Stream<T> _watch<T>(
   BacletClient client,
   String path,
   Map<String, String> query,
   FutureOr<T> Function(List<Json> rows) parse,
   Future<T> Function() fetch, {
-  String endpoint = 'database/events',
+  String kind = 'rows',
 }) {
   late final StreamController<T> controller;
-  StreamSubscription<String>? lines;
-  Timer? retry;
-  Timer? poll;
+  void Function()? leave;
   var closed = false;
-  var wait = const Duration(seconds: 1);
   String? last;
-  // The rows as last streamed. A message with only the changed rows builds on them.
-  var rows = <Json>[];
-  var event = '';
-  // One message at a time and in order, for the same reason.
+  String? complaint;
+  // One at a time and in order, because reading a big table takes a while.
   var queue = Future<void>.value();
 
-  void deliver(T value) {
-    final encoded = jsonEncode(value);
-    if (closed || encoded == last) return;
-    last = encoded;
-    controller.add(value);
+  void fail(Object error, StackTrace stack) {
+    // The same trouble again and again is told once.
+    if (closed || '$error' == complaint) return;
+    complaint = '$error';
+    last = null;
+    controller.addError(error, stack);
   }
 
-  Future<void> refetch() async {
-    try {
-      deliver(await fetch());
-    } catch (error, stack) {
-      if (!closed) controller.addError(error, stack);
-    }
-  }
+  Future<void> add(FutureOr<T> Function() load) => queue = queue.then((_) async {
+        if (closed) return;
+        try {
+          final value = await load();
+          complaint = null;
+          final encoded = jsonEncode(value);
+          if (closed || encoded == last) return;
+          last = encoded;
+          controller.add(value);
+        } catch (error, stack) {
+          fail(error, stack);
+        }
+      });
 
-  late final Future<void> Function() connect;
-
-  void disconnected() {
-    lines?.cancel();
-    lines = null;
-    if (closed || (retry?.isActive ?? false)) return;
-    if (wait > const Duration(seconds: 1) && poll == null) {
-      unawaited(refetch());
-      poll = Timer.periodic(const Duration(milliseconds: 2500), (_) => unawaited(refetch()));
-    }
-    retry = Timer(wait, () => unawaited(connect()));
-    wait = Duration(seconds: min(wait.inSeconds * 2, 30));
-  }
-
-  connect = () async {
-    try {
-      final session = await client.getSession();
-      if (closed) return;
-      final request = http.Request(
-        'GET',
-        client.uri('/v1/projects/${client.projectId}/$endpoint', {'path': path, 'changes': '1', ...query}),
-      )..headers.addAll({...client.headers(accessToken: session?.accessToken), 'Accept': 'text/event-stream'});
-      final response = await client.http_.send(request).timeout(const Duration(seconds: 30));
-      if (response.statusCode != 200) {
-        BacletClient.decode(await http.Response.fromStream(response));
-        throw BacletException('The change stream returned ${response.statusCode}.');
-      }
-      if (closed) {
-        unawaited(response.stream.listen(null).cancel());
-        return;
-      }
-      lines = response.stream.transform(utf8.decoder).transform(const LineSplitter()).listen(
-        (line) {
-          if (line.startsWith('event: ')) event = line.substring(7);
-          if (!line.startsWith('data: ')) return;
-          wait = const Duration(seconds: 1);
-          poll?.cancel();
-          poll = null;
-          final onlyChanges = event == 'changes';
-          queue = queue.then((_) async {
-            try {
-              final message = jsonDecode(line.substring(6));
-              rows = onlyChanges ? _applyChanges(rows, message as Json) : (message as List).cast<Json>();
-              // A copy, because apps may sort or change the list they get.
-              deliver(await parse(List.of(rows)));
-            } catch (error, stack) {
-              if (!closed) controller.addError(error, stack);
-            }
-          });
-        },
-        onError: (_) => disconnected(),
-        onDone: disconnected,
-        cancelOnError: true,
-      );
-    } on BacletException catch (error, stack) {
-      // A refused table stays refused, so tell the app instead of retrying in silence.
-      if (error.isRejected && !closed) controller.addError(error, stack);
-      disconnected();
-    } catch (_) {
-      disconnected();
-    }
-  };
-
+  final limit = query['limit'];
   controller = StreamController<T>(
-    onListen: () => unawaited(connect()),
-    onCancel: () async {
+    onListen: () => leave = client.follow({
+      'kind': kind,
+      'path': path,
+      for (final name in const ['where', 'orderBy', 'cursor'])
+        if (query[name] != null) name: query[name],
+      if (query['desc'] == 'true') 'desc': true,
+      if (limit != null) 'limit': int.parse(limit),
+    }, LiveFollower(onData: (rows) => unawaited(add(() => parse(rows))), onError: fail, poll: () => add(fetch))),
+    onCancel: () {
       closed = true;
-      retry?.cancel();
-      poll?.cancel();
-      await lines?.cancel();
+      leave?.call();
     },
   );
   return controller.stream;

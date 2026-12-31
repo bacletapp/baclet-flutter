@@ -23,6 +23,40 @@ BacletClient clientWith(MockClientHandler handler) =>
 BacletAuth authFor(BacletClient client, {UrlOpener? open, Stream<Uri>? links}) =>
     BacletAuth(client, openUrl: open ?? (_) async => true, links: () => links ?? const Stream.empty());
 
+/// A server for the shared connection. It answers each list with [answer], and other requests with [other].
+class FakeLive {
+  FakeLive(this.answer, {this.other});
+
+  final Iterable<String> Function(Map<String, dynamic> follow) answer;
+  final http.Response Function(http.BaseRequest request, String body)? other;
+  final List<Map<String, dynamic>> asked = [];
+  final List<StreamController<List<int>>> streams = [];
+
+  static String event(String name, Object id, Map<String, Object?> message) =>
+      'event: $name\ndata: ${jsonEncode({'id': id, ...message})}\n\n';
+
+  void say(String text) => streams.last.add(utf8.encode(text));
+
+  http.Client get client => MockClient.streaming((request, body) async {
+        final text = await body.bytesToString();
+        if (!request.url.path.endsWith('/live')) {
+          final response = other!(request, text);
+          return http.StreamedResponse(Stream.value(response.bodyBytes), response.statusCode);
+        }
+        expect(request.headers['X-Baclet-Publishable-Key'], key);
+        final asks = jsonDecode(text) as Map<String, dynamic>;
+        asked.add({...asks, 'token': request.headers['Authorization']});
+        final stream = StreamController<List<int>>();
+        streams.add(stream);
+        for (final one in (asks['follow'] as List).cast<Map<String, dynamic>>()) {
+          answer(one).forEach(say);
+        }
+        return http.StreamedResponse(stream.stream, 200);
+      });
+}
+
+Future<void> soon([int ms = 60]) => Future<void>.delayed(Duration(milliseconds: ms));
+
 void main() {
   test('refuses a secret key', () {
     expect(() => BacletClient(apiUrl: 'x.app', publishableKey: 'sk_secret'), throwsA(isA<BacletException>()));
@@ -124,20 +158,88 @@ void main() {
     expect(await table.row('nope').get(), isNull);
   });
 
-  test('streams changes', () async {
-    final client = BacletClient(
-      apiUrl: 'https://api.baclet.app',
-      publishableKey: key,
-      httpClient: MockClient.streaming((request, _) async {
-        expect(request.headers['X-Baclet-Publishable-Key'], key);
-        return http.StreamedResponse(
-          Stream.value(utf8.encode('event: snapshot\ndata: [{"key":"a","n":1}]\n\n: ping\n\n')),
-          200,
-        );
-      }),
-    );
-    final rows = await BacletDatabase(client).table('items').snapshots().first;
-    expect(rows.single['n'], 1);
+  test('everything an app follows shares one connection', () async {
+    final server = FakeLive((one) => [
+          FakeLive.event('rows', one['id'] as String, {'hash': 'h${one['limit']}', 'rows': [{'key': 'n${one['limit']}'}]}),
+          ': ping\n\n',
+        ]);
+    final client = BacletClient(apiUrl: 'https://api.baclet.app', publishableKey: key, httpClient: server.client);
+    final items = BacletDatabase(client).table('items');
+    final seen = <String, String>{};
+    void show(String name, List<Map<String, dynamic>> rows) => seen[name] = rows.map((row) => row['key']).join();
+    final all = [
+      for (var i = 1; i <= 20; i++) items.limit(i).snapshots().listen((rows) => show('q$i', rows)),
+      items.limit(1).snapshots().listen((rows) => show('twin', rows)),
+    ];
+    await soon();
+    expect(server.asked, hasLength(1));
+    expect(server.asked.single['follow'], hasLength(20));
+    expect([seen['q1'], seen['twin'], seen['q20']], ['n1', 'n1', 'n20']);
+
+    // One more list says what the app has already.
+    all.add(items.limit(99).snapshots().listen((rows) => show('late', rows)));
+    await soon(120);
+    expect(server.asked, hasLength(2));
+    expect((server.asked.last['follow'] as List).firstWhere((one) => (one as Map)['limit'] == 5), containsPair('have', 'h5'));
+    expect(server.asked.last['connection'], server.asked.first['connection']);
+    expect(server.streams.first.hasListener, isFalse);
+    expect(seen['late'], 'n99');
+    for (final one in all) {
+      await one.cancel();
+    }
+    await soon(400);
+    expect(server.streams.last.hasListener, isFalse);
+  });
+
+  test('another person signing in starts anew', () async {
+    final server = FakeLive((one) => [FakeLive.event('rows', one['id'] as String, {'hash': 'h', 'rows': <Object>[]})]);
+    final client = BacletClient(apiUrl: 'https://api.baclet.app', publishableKey: key, httpClient: server.client);
+    await client.saveSession(session('a'));
+    final listening = BacletDatabase(client).table('items').snapshots().listen((_) {});
+    await soon();
+    await client.saveSession({...session('b'), 'user': {'id': 'u2', 'display_name': 'Eve'}});
+    await soon();
+    expect(server.streams.first.hasListener, isFalse);
+    expect(server.asked.last['token'], 'Bearer b');
+    expect((server.asked.last['follow'] as List).single, isNot(contains('have')));
+    await listening.cancel();
+    await soon(400);
+  });
+
+  test('a refused list says so once', () async {
+    final server = FakeLive((one) => [
+          for (var i = 0; i < 3; i++) FakeLive.event('refused', one['id'] as String, {'status': 403, 'detail': 'No rule'}),
+        ]);
+    final client = BacletClient(apiUrl: 'https://api.baclet.app', publishableKey: key, httpClient: server.client);
+    final errors = <Object>[];
+    final listening = BacletDatabase(client).table('items').snapshots().listen((_) {}, onError: errors.add);
+    await soon();
+    expect(errors.single, isA<BacletException>().having((error) => error.status, 'status', 403));
+    await listening.cancel();
+    await soon(400);
+  });
+
+  test('people manage their own account', () async {
+    final sent = <String>[];
+    final client = clientWith((request) async {
+      sent.add('${request.method} ${request.url.path.split('/').last} ${request.body}');
+      return json(request.method == 'PATCH'
+          ? {'user': {'id': 'u1', 'display_name': 'New', 'role': 'admin'}}
+          : {'message': 'ok'});
+    });
+    await client.saveSession(session('a'));
+    final auth = authFor(client);
+    final user = await auth.updateProfile(displayName: 'New');
+    expect(user?.displayName, 'New');
+    expect(auth.currentUser?.isAdmin, isTrue);
+    await auth.changePassword(currentPassword: 'old', newPassword: 'new');
+    await auth.deleteAccount(password: 'new');
+    expect(auth.currentUser, isNull);
+    expect(sent, [
+      'PATCH me {"display_name":"New"}',
+      'POST change-password {"current_password":"old","new_password":"new"}',
+      'POST delete-account {"password":"new"}',
+    ]);
   });
 
   test('filters and sorts together', () async {
@@ -164,19 +266,12 @@ void main() {
   });
 
   test('applies only the changed rows', () async {
-    final stream = [
-      'event: snapshot\ndata: [{"key":"c"},{"key":"b"},{"key":"a"}]\n\n',
-      'event: changes\ndata: {"set":[{"key":"d"}],"at":[0],"remove":["a"]}\n\n',
-      'event: changes\ndata: {"set":[{"key":"b","n":2},{"key":"e"}],"at":[0,2],"remove":["c"]}\n\n',
-    ].join();
-    final client = BacletClient(
-      apiUrl: 'https://api.baclet.app',
-      publishableKey: key,
-      httpClient: MockClient.streaming((request, _) async {
-        expect(request.url.queryParameters['changes'], '1');
-        return http.StreamedResponse(Stream.value(utf8.encode(stream)), 200);
-      }),
-    );
+    final server = FakeLive((one) => [
+          FakeLive.event('rows', one['id'] as String, {'hash': '1', 'rows': [{'key': 'c'}, {'key': 'b'}, {'key': 'a'}]}),
+          FakeLive.event('changes', one['id'] as String, {'hash': '2', 'changes': {'set': [{'key': 'd'}], 'at': [0], 'remove': ['a']}}),
+          FakeLive.event('changes', one['id'] as String, {'hash': '3', 'changes': {'set': [{'key': 'b', 'n': 2}, {'key': 'e'}], 'at': [0, 2], 'remove': ['c']}}),
+        ]);
+    final client = BacletClient(apiUrl: 'https://api.baclet.app', publishableKey: key, httpClient: server.client);
     final seen = <String>[];
     await BacletDatabase(client).table('messages').snapshots().take(3).forEach((rows) {
       seen.add(rows.map((row) => row['key']).join());
@@ -187,21 +282,14 @@ void main() {
 
   test('shows who is online, and sends typing sparingly', () async {
     final typing = <Object?>[];
-    final client = BacletClient(
-      apiUrl: 'https://api.baclet.app',
-      publishableKey: key,
-      httpClient: MockClient.streaming((request, body) async {
-        if (request.method == 'POST') {
-          typing.add((jsonDecode(await body.bytesToString()) as Map)['typing']);
-          return http.StreamedResponse(Stream.value(utf8.encode('{"key":"x"}')), 200);
-        }
-        expect(request.url.path, '/v1/projects/$project/presence/events');
-        return http.StreamedResponse(
-          Stream.value(utf8.encode('event: presence\ndata: [{"userId":"u2","online":true,"typing":true}]\n\n')),
-          200,
-        );
-      }),
+    final server = FakeLive(
+      (one) => [FakeLive.event('presence', one['id'] as String, {'people': [{'userId': 'u2', 'online': true, 'typing': true}]})],
+      other: (request, body) {
+        typing.add((jsonDecode(body) as Map)['typing']);
+        return json({'key': 'x'});
+      },
     );
+    final client = BacletClient(apiUrl: 'https://api.baclet.app', publishableKey: key, httpClient: server.client);
     await client.saveSession(session('a'));
     final presence = BacletDatabase(client).table('chats').row('c1').presence();
     final people = await presence.people.first;

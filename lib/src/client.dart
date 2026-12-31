@@ -5,6 +5,7 @@ import 'package:http/http.dart' as http;
 
 import 'error.dart';
 import 'json.dart';
+import 'live.dart';
 import 'models.dart';
 import 'offline.dart';
 import 'session_store.dart';
@@ -36,6 +37,8 @@ class BacletClient {
 
   /// Keeps rows and changes on the device. Null unless the app asked for it.
   Offline? offline;
+
+  final List<Live> _live = [];
 
   final StreamController<BacletSession?> _changes = StreamController.broadcast();
   BacletSession? _session;
@@ -179,6 +182,16 @@ class BacletClient {
     }
   }
 
+  /// Follows something through the app's shared connection, until the returned function is called.
+  void Function() follow(Json what, LiveFollower follower) {
+    final name = jsonEncode(what);
+    for (final live in _live) {
+      if (live.hasRoomFor(name)) return live.follow(what, follower);
+    }
+    _live.add(Live(this));
+    return _live.last.follow(what, follower);
+  }
+
   static dynamic decode(http.Response response) {
     dynamic json;
     try {
@@ -196,6 +209,9 @@ class BacletClient {
 
   void close() {
     offline?.close();
+    for (final live in _live) {
+      live.close();
+    }
     _changes.close();
     http_.close();
   }
