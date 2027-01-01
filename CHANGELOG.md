@@ -1,3 +1,8 @@
+## 0.3.1
+
+- `db.batch()`: up to 100 changes that happen together, or not at all. With a `requestId` the same request happens once, however often it is sent.
+- `increment()`: adds to a number in the database, and refuses to go below `min`.
+
 ## 0.3.0
 
 - Everything an app follows shares one connection. A screen can follow as many lists, rows and rooms as it needs, and no longer runs out of connections on Android.

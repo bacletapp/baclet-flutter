@@ -1,6 +1,6 @@
 name: baclet
 description: Auth, database, storage, realtime and functions for Flutter apps built on Baclet.
-version: 0.3.0
+version: 0.3.1
 homepage: https://baclet.app
 repository: https://github.com/bacletapp/baclet-flutter
 

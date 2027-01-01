@@ -21,6 +21,18 @@ class BacletDatabase {
   /// A table, such as `products`.
   BacletTable table(String name) => BacletTable._(_client, name, const {});
 
+  /// Collects changes that happen together, or not at all. Give your own [requestId], such as the ID of
+  /// the tap or the payment, and the same request happens once for 30 days, also after the app was
+  /// closed in between.
+  ///
+  /// ```dart
+  /// final batch = db.batch(requestId: 'order-$orderId');
+  /// batch.update(stock.row(id), {'left': increment(-1, min: 0)});
+  /// batch.add(db.table('orders'), {'product': id});
+  /// await batch.commit();
+  /// ```
+  BacletBatch batch({String? requestId}) => BacletBatch._(_client, requestId ?? newKey());
+
   Offline get _offline {
     final offline = _client.offline;
     if (offline == null) throw const BacletException('Pass offline: true to Baclet.initialize() first.');
@@ -44,6 +56,70 @@ class BacletDatabase {
 
 /// The server's time, as the value of a field: `{'paidAt': serverTimestamp}`.
 const serverTimestamp = {'.sv': 'timestamp'};
+
+/// Adds to a number that is in the database, so that two people who do it at once both count. Takes
+/// away with a negative number. With [min], nothing happens if the result would be lower, and the
+/// error has status 412. Use text, such as `'0.1'`, for amounts that a double cannot hold exactly.
+///
+/// ```dart
+/// await db.table('posts').row(id).update({'likes': increment(1)});
+/// ```
+Json increment(Object by, {Object? min}) => {
+      '.sv': {'increment': by, if (min != null) 'min': min},
+    };
+
+bool _hasIncrement(Json value) => value.values.any((field) => field is Map && field['.sv'] is Map);
+
+/// What a batch did.
+class BacletBatchResult {
+  const BacletBatchResult(this.keys, {required this.repeated});
+
+  /// The row of each change, in the order you made them.
+  final List<String> keys;
+
+  /// The same request was done before, so nothing happened now. [keys] are the rows from then.
+  final bool repeated;
+}
+
+/// Up to 100 changes that happen together, or not at all. Make one with [BacletDatabase.batch].
+class BacletBatch {
+  BacletBatch._(this._client, this._requestId);
+
+  final BacletClient _client;
+  final String _requestId;
+  final _writes = <Json>[];
+
+  /// Adds a row and returns its key, so that other rows of the batch can point at it.
+  String add(BacletTable table, Json value, {String? key}) {
+    final chosen = key ?? newKey();
+    _writes.add({'op': 'add', 'path': table.name, 'key': chosen, 'value': value});
+    return chosen;
+  }
+
+  /// Changes the given fields of an existing row.
+  void update(BacletRow row, Json value, {String? ifVersion}) =>
+      _writes.add({'op': 'update', 'path': row.table, 'key': row.key, 'value': value, if (ifVersion != null) 'ifVersion': ifVersion});
+
+  void delete(BacletRow row) => _writes.add({'op': 'remove', 'path': row.table, 'key': row.key});
+
+  /// Sends the changes. It needs a connection and never waits offline. Calling it again after an error
+  /// is safe: the changes never happen twice.
+  Future<BacletBatchResult> commit() async {
+    if (_writes.isEmpty) return const BacletBatchResult([], repeated: false);
+    const waits = [400, 1200, 3000];
+    for (var attempt = 0;; attempt++) {
+      try {
+        final done = await _client.sendAsUser('POST', '/v1/projects/${_client.projectId}/database/batch',
+            body: {'requestId': _requestId, 'writes': _writes}) as Json;
+        return BacletBatchResult([for (final key in done['keys'] as List) '$key'], repeated: done['repeated'] == true);
+      } on BacletException catch (error) {
+        // No answer does not mean that nothing happened. The request ID makes asking again safe.
+        if (!const [0, 502, 503, 504].contains(error.status) || attempt >= waits.length) rethrow;
+        await Future<void>.delayed(Duration(milliseconds: waits[attempt]));
+      }
+    }
+  }
+}
 
 /// What a live list or row holds at one moment.
 class BacletSnapshot<T> {
@@ -176,6 +252,7 @@ class BacletRow {
 
   /// Creates the row, or changes the given fields when it exists.
   Future<void> set(Json value) async {
+    if (_hasIncrement(value)) throw const BacletException('Use update() with increment(), on a row that exists.', status: 400);
     final offline = _client.offline;
     if (offline != null) {
       await offline.write(WriteType.set, table, key, value);
@@ -199,6 +276,11 @@ class BacletRow {
 
   /// Changes the given fields of an existing row.
   Future<void> update(Json value) async {
+    if (_hasIncrement(value)) {
+      // Sent twice, it would add twice. A batch has a request ID, so it cannot.
+      await (BacletBatch._(_client, newKey())..update(this, value)).commit();
+      return;
+    }
     final offline = _client.offline;
     if (offline != null) {
       await offline.write(WriteType.update, table, key, value);
